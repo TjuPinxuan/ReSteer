@@ -76,3 +76,8 @@ matching raw output before rerunning with other training settings.
 Run the offline tests with `uv run pytest -q`. They use a tiny random model and
 verify cached injection against teacher forcing, gradient flow through the
 frozen LM, and the generation count.
+
+For a fixed-strength, three-dataset comparison with the released ODESteer
+baselines, see [the baseline experiment](experiments/baselines/README.md).
+For completed results and pending rounds, see the
+[experiment summary](experiments/RESULTS.md).
