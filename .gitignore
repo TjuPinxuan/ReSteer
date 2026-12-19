@@ -27,5 +27,7 @@ activations/
 *.out
 # *.png
 *.csv
+# Per-question source data for the checked-in Fig. C reproduction.
+!experiments/vector_reliability/diagnostics_question.csv
 *.jsonl
 .DS_Store

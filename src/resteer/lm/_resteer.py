@@ -211,12 +211,12 @@ class ReSteer:
         self.network.eval()
 
     @torch.no_grad()
-    def generate(self, prompts, config, *, T=3):
+    def steering_vector(self, prompt_ids, config, *, T=3):
+        """Compute the applied vector using prompt-only feedback rollouts."""
         T = update_count(T)
         if self.mean_vector is None or (T and self.network is None):
             raise RuntimeError("Fit ReSteer before generating.")
-        prompt_ids = self._prompt_ids(prompts)
-        vector = self.mean_vector.expand(len(prompts), -1)
+        vector = self.mean_vector.expand(len(prompt_ids), -1)
         if T:
             h = self._encode(prompt_ids)
             vector = vector.to(h)
@@ -224,4 +224,10 @@ class ReSteer:
                 generated = self._generate(prompt_ids, vector, config)
                 feedback = self._encode(prompt_ids, self._response_ids(generated))
                 vector = vector + self.alpha * self.network(h, feedback)
+        return vector
+
+    @torch.no_grad()
+    def generate(self, prompts, config, *, T=3):
+        prompt_ids = self._prompt_ids(prompts)
+        vector = self.steering_vector(prompt_ids, config, T=T)
         return self._generate(prompt_ids, vector, config)

@@ -65,3 +65,9 @@ Sources: the lab run's `resteer-iteration-ablation-seed42/summary.csv`,
 and `baselines/official-odesteer-v2-fresh/comparison.csv`, plus the local
 `results/truthfulqa/direct_mlp/summary.csv`. Raw outputs and checkpoints
 are not included.
+
+## TruthfulQA: vector reliability (Train vs. Test)
+
+The [Fig. C-style diagnostic](vector_reliability/README.md) compares NoSteer,
+ODESteer, L2S, and ReSteer on cosine similarity and relative norm error.
+It is not an MC1 or a generated-answer quality evaluation.
