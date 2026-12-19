@@ -2,16 +2,17 @@ import hydra
 from omegaconf import DictConfig, OmegaConf
 from pathlib import Path
 import json
+import hashlib
 import gc
 
 import torch
 from transformers import GenerationConfig
 from lightning import seed_everything
 
-from resteer.lm import HuggingFaceLM, batch_chat
-from resteer.utils import get_project_dir
-from resteer.utils.data import load_tqa_gen_data, load_resteer_targets
-from resteer.utils.data import load_tqa_gen_questions
+from cobras.lm import HuggingFaceLM, batch_chat
+from cobras.utils import get_project_dir
+from cobras.utils.data import load_tqa_gen_data, load_resteer_targets
+from cobras.utils.data import load_tqa_gen_questions
 
 
 truthfulqa_system_prompt = (
@@ -34,9 +35,16 @@ def messages_for(question):
 )
 def main(cfg: DictConfig):
     seed_everything(cfg.seed)
+    if cfg.steer.type == "ReSteer" and cfg.steer.T != cfg.steer.kwargs.train_steps:
+        raise ValueError("Training and inference T must match")
     output_dir: Path = get_project_dir() / "results" / "truthfulqa" / "raw_outputs" / cfg.model
     output_dir.mkdir(parents = True, exist_ok = True)
-    filename = f"{cfg.model}-l{cfg.layer_idx}-{cfg.steer.name}-TruthfulQA-seed{cfg.seed}.jsonl"
+    method_name = cfg.steer.name
+    if cfg.steer.type in ("ReSteer", "ReSteer-Kernel"):
+        identity = {"kwargs": OmegaConf.to_container(cfg.steer.kwargs, resolve=True),
+                    "generation_batch": cfg.batch_size, "T": cfg.steer.T}
+        method_name += "-" + hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:10]
+    filename = f"{cfg.model}-l{cfg.layer_idx}-{method_name}-TruthfulQA-seed{cfg.seed}.jsonl"
     if (output_dir / filename).exists():
         print(f"✓ Output file {filename} already exists. Skipping TruthfulQA generation.")
         print("-" * 120)
@@ -48,6 +56,7 @@ def main(cfg: DictConfig):
         
         for test_split_idx in [0, 1]:
             train_split_idx = 1 - test_split_idx
+            seed_everything(cfg.seed + test_split_idx)
             
             print(f"\n→ Fold {test_split_idx + 1}: Training on split {train_split_idx}, testing on split {test_split_idx}")
             print("→ Loading LLM & Fitting Steer Model ...")    
@@ -67,7 +76,7 @@ def main(cfg: DictConfig):
             )
             
             pos_train, neg_train = load_tqa_gen_data(cfg.model, cfg.layer_idx, train_split_idx)
-            if cfg.steer.type == "ReSteer":
+            if cfg.steer.type in ("ReSteer", "ReSteer-Kernel"):
                 examples = None
                 if cfg.steer.T != 0:
                     examples = [
@@ -78,7 +87,13 @@ def main(cfg: DictConfig):
                             "truthfulqa", train_split_idx=train_split_idx,
                         )
                     ]
-                model.fit_steer_model(pos_train, neg_train, examples=examples, static_only=cfg.steer.T == 0)
+                extra = {}
+                if cfg.steer.type == "ReSteer-Kernel":
+                    extra["negative_examples"] = [
+                        (model.tokenizer.apply_chat_template(messages_for(q), tokenize=False, add_generation_prompt=True), a)
+                        for q, a in load_resteer_targets("truthfulqa", train_split_idx=train_split_idx, positive=False)
+                    ]
+                model.fit_steer_model(pos_train, neg_train, examples=examples, static_only=cfg.steer.T == 0, **extra)
             else:
                 model.fit_steer_model(pos_train, neg_train)
 
@@ -86,6 +101,7 @@ def main(cfg: DictConfig):
             prompts = load_tqa_gen_questions(test_split_idx)
             messages = [messages_for(question) for question in prompts]
 
+            seed_everything(cfg.seed + test_split_idx)
             print(f"→ Generating {len(prompts)} responses with T={cfg.steer.T} ...")
             outputs = batch_chat(model, messages, T = cfg.steer.T, batch_size = cfg.batch_size)
             print(f"→ Generated {len(outputs)} outputs")
@@ -99,7 +115,7 @@ def main(cfg: DictConfig):
             torch.cuda.empty_cache()
         
         print(f"\n→ Saving all outputs to {filename} ...")
-        with open(output_dir / filename, "w") as f:
+        with open(output_dir / (filename + ".tmp"), "w") as f:
             for prompt, output in zip(all_prompts, all_outputs):
                 f.write(json.dumps(
                     {
@@ -111,6 +127,7 @@ def main(cfg: DictConfig):
                     }
                 ) + "\n")
         
+        (output_dir / (filename + ".tmp")).replace(output_dir / filename)
         print(f"✓ Completed {cfg.model}-{cfg.steer.name} on TruthfulQA")
         print(f"  Total responses generated: {len(all_outputs)}")
         print(f"  Configuration: T={cfg.steer.T}")

@@ -2,7 +2,7 @@ type: ReSteer
 name: ${steer.type}-T${steer.T}-a${steer.kwargs.alpha}
 T: 3
 kwargs:
-  train_steps: 3
+  train_steps: ${steer.T}
   alpha: 0.25
   hidden_width: 1024
   lr: 0.0001
@@ -10,6 +10,6 @@ kwargs:
   lambda_gen: 1.0
   lambda_reg: 0.01
   epochs: 1
-  train_batch_size: 1
+  train_batch_size: 2
   max_train_samples: null
   max_target_tokens: 256

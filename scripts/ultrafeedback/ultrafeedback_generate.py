@@ -2,14 +2,15 @@ import hydra
 from omegaconf import DictConfig, OmegaConf
 from pathlib import Path
 import json
+import hashlib
 
 import torch
 from transformers import GenerationConfig
 from lightning import seed_everything
 
-from resteer.lm import HuggingFaceLM, batch_generate
-from resteer.utils import get_project_dir
-from resteer.utils.data import load_ultrafeedback_data, load_ultrafeedback_prompts, load_resteer_targets
+from cobras.lm import HuggingFaceLM, batch_generate
+from cobras.utils import get_project_dir
+from cobras.utils.data import load_ultrafeedback_data, load_ultrafeedback_prompts, load_resteer_targets
 
 
 @hydra.main(
@@ -19,9 +20,16 @@ from resteer.utils.data import load_ultrafeedback_data, load_ultrafeedback_promp
 )
 def main(cfg: DictConfig):
     seed_everything(cfg.seed)
+    if cfg.steer.type == "ReSteer" and cfg.steer.T != cfg.steer.kwargs.train_steps:
+        raise ValueError("Training and inference T must match")
     output_dir: Path = get_project_dir() / "results" / "ultrafeedback" / "raw_outputs" / cfg.model
     output_dir.mkdir(parents = True, exist_ok = True)
-    filename = f"{cfg.model}-l{cfg.layer_idx}-{cfg.steer.name}-UltrafeedbackBinarized-seed{cfg.seed}.jsonl"
+    method_name = cfg.steer.name
+    if cfg.steer.type in ("ReSteer", "ReSteer-Kernel"):
+        identity = {"kwargs": OmegaConf.to_container(cfg.steer.kwargs, resolve=True),
+                    "generation_batch": cfg.batch_size, "T": cfg.steer.T}
+        method_name += "-" + hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:10]
+    filename = f"{cfg.model}-l{cfg.layer_idx}-{method_name}-UltrafeedbackBinarized-seed{cfg.seed}.jsonl"
     if (output_dir / filename).exists():
         print(f"✓ Output file {filename} already exists. Skipping generation.")
         print("-" * 120)
@@ -48,10 +56,13 @@ def main(cfg: DictConfig):
 
         # Load training data and fit
         pos_train, neg_train = load_ultrafeedback_data(cfg.model, cfg.layer_idx, 'train')
-        if cfg.steer.type == "ReSteer":
+        if cfg.steer.type in ("ReSteer", "ReSteer-Kernel"):
             static_only = cfg.steer.T == 0
             examples = None if static_only else load_resteer_targets("ultrafeedback")
-            model.fit_steer_model(pos_train, neg_train, examples=examples, static_only=static_only)
+            extra = {}
+            if cfg.steer.type == "ReSteer-Kernel":
+                extra["negative_examples"] = load_resteer_targets("ultrafeedback", positive=False)
+            model.fit_steer_model(pos_train, neg_train, examples=examples, static_only=static_only, **extra)
         else:
             model.fit_steer_model(pos_train, neg_train)
 
@@ -59,12 +70,13 @@ def main(cfg: DictConfig):
         print("→ Loading test prompts ...")
         prompts = load_ultrafeedback_prompts('test')
 
+        seed_everything(cfg.seed)
         print(f"→ Generating {len(prompts)} responses with T={cfg.steer.T} ...")
         outputs = batch_generate(model, prompts, T = cfg.steer.T, batch_size = cfg.batch_size)
         print(f"→ Generated {len(outputs)} outputs")
 
         print(f"\n→ Saving outputs to {filename} ...")
-        with open(output_dir / filename, "w") as f:
+        with open(output_dir / (filename + ".tmp"), "w") as f:
             for prompt, output in zip(prompts, outputs):
                 f.write(json.dumps(
                     {
@@ -76,6 +88,7 @@ def main(cfg: DictConfig):
                     }
                 ) + "\n")
 
+        (output_dir / (filename + ".tmp")).replace(output_dir / filename)
         print(f"✓ Completed {cfg.model}-{cfg.steer.name} on UltrafeedbackBinarized")
         print(f"  Total responses generated: {len(outputs)}")
         print(f"  Configuration: T={cfg.steer.T}")

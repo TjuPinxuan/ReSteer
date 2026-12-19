@@ -1,6 +1,6 @@
 defaults:
   - _self_
-  - steer: ReSteer
+  - steer: NoSteer
   - override hydra/hydra_logging: disabled
   - override hydra/job_logging: disabled
 
