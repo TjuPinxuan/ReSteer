@@ -6,8 +6,8 @@ from tokenizers.models import WordLevel
 from tokenizers.pre_tokenizers import Whitespace
 from transformers import GenerationConfig, LlamaConfig, LlamaForCausalLM, PreTrainedTokenizerFast
 
-from resteer.lm import HuggingFaceLM
-from resteer.lm._resteer import ReSteer
+from cobras.lm import HuggingFaceLM
+from cobras.lm._resteer import ReSteer
 
 
 def tiny_lm(**kwargs):
@@ -102,7 +102,7 @@ def test_static_only_does_not_train_or_encode():
 
 def test_target_loaders_use_training_references(tmp_path, monkeypatch):
     import json
-    from resteer.utils import data
+    from cobras.utils import data
 
     monkeypatch.setattr(data, "get_project_dir", lambda: tmp_path)
 

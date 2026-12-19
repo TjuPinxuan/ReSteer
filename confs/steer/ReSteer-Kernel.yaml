@@ -1,0 +1,13 @@
+type: ReSteer-Kernel
+name: ${steer.type}-T${steer.T}-a${steer.kwargs.alpha}
+T: 3
+kwargs:
+  alpha: 0.25
+  train_batch_size: 2
+  max_train_samples: null
+  max_target_tokens: 256
+  n_components: 8000
+  degree: 2
+  gamma: 0.1
+  coef0: 1.0
+  lin_clf_type: lr

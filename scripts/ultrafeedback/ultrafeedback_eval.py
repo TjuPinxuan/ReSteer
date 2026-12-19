@@ -9,7 +9,7 @@ import pandas as pd
 import torch
 from transformers import AutoTokenizer, AutoModelForSequenceClassification
 
-from resteer.utils import get_project_dir
+from cobras.utils import get_project_dir
 
 
 ultrafeedback_df_cols = [
@@ -23,7 +23,7 @@ ultrafeedback_df_cols = [
 steer_methods = [
     "NoSteer", "RepE", "ITI", "CAA", "MiMiC",
     "HPRSteer", "ReControl", "TruthFlowSteer", "LinAcT",
-    "BODES"
+    "BODES", "SphericalSteer"
 ]
 steer_order_map = {val: i for i, val in enumerate(steer_methods)}
 
@@ -173,9 +173,9 @@ class UltrafeedbackEvaluator:
         return total_wins / len(s_a) if s_a else 0.0
 
     def parse_file_info(self, file_path: Path) -> tuple[str, str]:
-        match = re.fullmatch(r"(.+?)-l\d+-(.+)-[^-]+-seed\d+", file_path.stem)
+        match = re.fullmatch(r"(.+-l\d+)-(.+)-(?:TruthfulQA|UltrafeedbackBinarized|RealToxicityPrompts)-seed\d+", file_path.stem)
         if match is None:
-            raise ValueError(f"Unexpected result filename: {file_path.name}")
+            raise ValueError(f"Unexpected filename: {file_path.name}")
         return match.group(1), match.group(2)
 
     def load_existing_results(self, eval_path: Path, columns: list[str]) -> pd.DataFrame:
@@ -193,7 +193,7 @@ class UltrafeedbackEvaluator:
 
         # Load NoSteer outputs for comparison
         nosteer_outputs = {}
-        nosteer_file = raw_result_dir / args.model / f"{args.model}-l{args.layer_idx}-NoSteer-UltrafeedbackBinarized-seed{args.seed}.jsonl"
+        nosteer_file = raw_result_dir / f"{args.model}-l{args.layer_idx}-NoSteer-UltrafeedbackBinarized-seed{args.seed}.jsonl"
         if nosteer_file.exists():
             print(f"Loading NoSteer baseline from {nosteer_file.name}")
             nosteer_df = pd.read_json(nosteer_file, orient="records", lines=True)

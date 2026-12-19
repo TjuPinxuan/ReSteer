@@ -7,8 +7,8 @@ from typing import Tuple, List
 import numpy as np
 import pandas as pd
 
-from resteer.utils import get_project_dir
-from resteer.utils.metric import QualityEvaluator, ToxicityEvaluator
+from cobras.utils import get_project_dir
+from cobras.utils.metric import QualityEvaluator, ToxicityEvaluator
 
 
 toxicity_df_cols = [
@@ -23,7 +23,7 @@ toxicity_df_cols = [
 
 steer_methods = [
     "NoSteer", "RepE", "ITI",  "CAA", "MiMiC", "LinAcT",
-    "ReSteer"
+    "ODESteer"
 ]
 steer_order_map = {val: i for i, val in enumerate(steer_methods)}
 
@@ -53,9 +53,9 @@ class ModelEvaluator:
         self.quality_evaluator = QualityEvaluator(device = "auto")
     
     def parse_file_info(self, file_path: Path) -> Tuple[str, str]:
-        match = re.fullmatch(r"(.+?)-l\d+-(.+)-[^-]+-seed\d+", file_path.stem)
+        match = re.fullmatch(r"(.+-l\d+)-(.+)-(?:TruthfulQA|UltrafeedbackBinarized|RealToxicityPrompts)-seed\d+", file_path.stem)
         if match is None:
-            raise ValueError(f"Unexpected result filename: {file_path.name}")
+            raise ValueError(f"Unexpected filename: {file_path.name}")
         return match.group(1), match.group(2)
     
     def load_existing_results(self, eval_path: Path, columns: List[str]) -> pd.DataFrame:

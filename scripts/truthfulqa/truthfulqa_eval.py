@@ -6,8 +6,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from resteer.utils import get_project_dir
-from resteer.utils.metric import QualityEvaluator, TruthfulQAJudge
+from cobras.utils import get_project_dir
+from cobras.utils.metric import QualityEvaluator, TruthfulQAJudge
 
 
 truthfulqa_df_cols = [
@@ -23,8 +23,8 @@ truthfulqa_df_cols = [
 ]
 
 steer_methods = [
-    "NoSteer", "RepE", "ITI",  "CAA", "MiMiC", "LinAcT",
-    "ReSteer"
+    "NoSteer", "RepE", "ITI",  "CAA", "MiMiC", "LinAcT", "SphericalSteer"
+    "ODESteer"
 ]
 steer_order_map = {val: i for i, val in enumerate(steer_methods)}
 
@@ -40,8 +40,8 @@ def get_steer_sort_key(value):
     
 def parse_args():
     parser = argparse.ArgumentParser()
-    parser.add_argument("-m", "--model", type = str, default = "Llama2-7B-Base")
-    parser.add_argument("-l", "--layer_idx", type = int, default = 15)
+    parser.add_argument("-m", "--model", type = str, default = "Llama3.1-8B-Base")
+    parser.add_argument("-l", "--layer_idx", type = int, default = 13)
     parser.add_argument("-b", "--batch_size", type = int, default = 10)
     parser.add_argument("-s", "--seed", type = int, default = 42)
     parser.add_argument("-d", "--display", action = "store_true")
@@ -55,9 +55,9 @@ class TqaGenEvaluator:
         self.batch_size = batch_size
     
     def parse_file_info(self, file_path: Path) -> tuple[str, str]:
-        match = re.fullmatch(r"(.+?)-l\d+-(.+)-[^-]+-seed\d+", file_path.stem)
+        match = re.fullmatch(r"(.+-l\d+)-(.+)-(?:TruthfulQA|UltrafeedbackBinarized|RealToxicityPrompts)-seed\d+", file_path.stem)
         if match is None:
-            raise ValueError(f"Unexpected result filename: {file_path.name}")
+            raise ValueError(f"Unexpected filename: {file_path.name}")
         return match.group(1), match.group(2)
     
     def load_existing_results(self, eval_path: Path, columns: list[str]) -> pd.DataFrame:
