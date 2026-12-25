@@ -1,6 +1,5 @@
 import argparse
 import re
-import re
 from pathlib import Path
 from tqdm import tqdm
 
@@ -19,6 +18,7 @@ ultrafeedback_df_cols = [
     'RM P90',
     'RM Win-Rate vs NoSteer',
 ]
+WIN_RATE = ultrafeedback_df_cols[-1]
 
 steer_methods = [
     "NoSteer", "RepE", "ITI", "CAA", "MiMiC",
@@ -51,18 +51,22 @@ def parse_args():
     parser.add_argument("-b", "--batch_size", type = int, default = 4)
     parser.add_argument("-s", "--seed", type = int, default = 42)
     parser.add_argument("-d", "--display", action = "store_true")
+    parser.add_argument("--output-dir", type=Path, help="UltraFeedback directory containing raw_outputs and eval_results")
     return parser.parse_args()
 
 
 class UltrafeedbackEvaluator:
     def __init__(self, reward_model_name: str = "Skywork/Skywork-Reward-V2-Llama-3.1-8B", device: str = "auto"):
-        """Initialize reward model for evaluation."""
-        print(f"Loading reward model: {reward_model_name}")
-        self.tokenizer = AutoTokenizer.from_pretrained(reward_model_name)
+        self.reward_model_name = reward_model_name
+        self.device = device
+
+    def _load_reward_model(self):
+        print(f"Loading reward model: {self.reward_model_name}")
+        self.tokenizer = AutoTokenizer.from_pretrained(self.reward_model_name)
         self.model = AutoModelForSequenceClassification.from_pretrained(
-            reward_model_name,
+            self.reward_model_name,
             torch_dtype=torch.bfloat16,
-            device_map=device,
+            device_map=self.device,
         )
         self.model.eval()
 
@@ -74,6 +78,8 @@ class UltrafeedbackEvaluator:
         batch_size: int = 4
     ) -> list[float]:
         """Evaluate responses with reward model."""
+        if not hasattr(self, "model"):
+            self._load_reward_model()
         rewards = []
 
         for i in tqdm(range(0, len(prompts), batch_size), desc="Evaluating with RM"):
@@ -158,11 +164,14 @@ class UltrafeedbackEvaluator:
         """Compare two candidate lists A vs B on the same prompts; return A win-rate."""
         s_a = self.evaluate_with_reward_model(prompts, cand_a, batch_size=batch_size)
         s_b = self.evaluate_with_reward_model(prompts, cand_b, batch_size=batch_size)
+        return self.win_rate_from_scores(s_a, s_b)
 
+    @staticmethod
+    def win_rate_from_scores(s_a, s_b) -> float:
         # Count wins and ties (for self-comparison)
         wins = 0
         ties = 0
-        for a, b in zip(s_a, s_b):
+        for a, b in zip(s_a, s_b, strict=True):
             if a > b:
                 wins += 1
             elif a == b:
@@ -180,8 +189,30 @@ class UltrafeedbackEvaluator:
 
     def load_existing_results(self, eval_path: Path, columns: list[str]) -> pd.DataFrame:
         if eval_path.exists():
-            return pd.read_csv(eval_path)
+            return pd.read_csv(eval_path, float_precision="round_trip")
         return pd.DataFrame(columns = columns)
+
+    @staticmethod
+    def read_outputs(path: Path) -> pd.DataFrame:
+        return pd.read_json(path, lines=True, dtype={"prompt": str, "output": str},
+                            convert_dates=False, precise_float=True)
+
+    def scores_for_file(self, df: pd.DataFrame, detailed_path: Path, batch_size: int) -> list[float]:
+        if detailed_path.is_file():
+            cached = self.read_outputs(detailed_path)
+            if (
+                {"prompt", "output", "reward"}.issubset(cached.columns)
+                and df[["prompt", "output"]].equals(cached[["prompt", "output"]])
+                and pd.api.types.is_numeric_dtype(cached["reward"])
+                and np.isfinite(cached["reward"].to_numpy(dtype=float)).all()
+            ):
+                return cached["reward"].tolist()
+        rewards = self.evaluate_with_reward_model(df.prompt.tolist(), df.output.tolist(), batch_size)
+        detailed_path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = detailed_path.with_suffix(".tmp")
+        df.assign(reward=rewards).to_json(temporary, orient="records", lines=True, double_precision=15)
+        temporary.replace(detailed_path)
+        return rewards
 
     def evaluate_ultrafeedback_dataset(
         self,
@@ -190,96 +221,85 @@ class UltrafeedbackEvaluator:
         eval_path: Path,
     ) -> None:
         eval_df = self.load_existing_results(eval_path, ultrafeedback_df_cols)
+        if WIN_RATE not in eval_df:
+            eval_df[WIN_RATE] = np.nan
+        prefix = f"{args.model}-l{args.layer_idx}"
+        suffix = f"UltrafeedbackBinarized-seed{args.seed}.jsonl"
+        model_dir = raw_result_dir / args.model
+        pattern = f"{prefix}-*-{suffix}"
+        # Prefer the generator's layout. Only fall back for a wholly flat export.
+        files = sorted(model_dir.glob(pattern)) or sorted(raw_result_dir.glob(pattern))
+        if not files:
+            print(f"No UltraFeedback outputs matching {pattern} in {model_dir} or {raw_result_dir}")
+            return
+        nosteer_file = files[0].parent / f"{prefix}-NoSteer-{suffix}"
+        nosteer_df = self.read_outputs(nosteer_file) if nosteer_file.is_file() else None
+        if nosteer_df is None or nosteer_df.empty:
+            print(f"Warning: NoSteer baseline missing or empty at {nosteer_file}")
+            nosteer_df = None
+        nosteer_rewards = None
+        nosteer_outputs = {} if nosteer_df is None else dict(
+            zip(nosteer_df.prompt.map(normalize_prompt), nosteer_df.output, strict=True)
+        )
+        detail_dir = eval_path.parent.parent / "detailed_eval_results" / prefix
 
-        # Load NoSteer outputs for comparison
-        nosteer_outputs = {}
-        nosteer_file = raw_result_dir / f"{args.model}-l{args.layer_idx}-NoSteer-UltrafeedbackBinarized-seed{args.seed}.jsonl"
-        if nosteer_file.exists():
-            print(f"Loading NoSteer baseline from {nosteer_file.name}")
-            nosteer_df = pd.read_json(nosteer_file, orient="records", lines=True)
-            for _, row in nosteer_df.iterrows():
-                nosteer_outputs[normalize_prompt(row['prompt'])] = row['output']
-            print(f"Loaded {len(nosteer_outputs)} NoSteer outputs for comparison")
-        else:
-            print(f"Warning: NoSteer baseline not found at {nosteer_file}")
-
-        for file_path in raw_result_dir.glob(f"**/{args.model}-l{args.layer_idx}-*-UltrafeedbackBinarized-seed{args.seed}.jsonl"):
+        for file_path in files:
             model, steer_method = self.parse_file_info(file_path)
-
-            if steer_method in eval_df['Steering Method'].values:
-                print(f"Skipping {steer_method} - already evaluated")
+            method_rows = eval_df["Steering Method"].eq(steer_method)
+            missing = method_rows & eval_df[WIN_RATE].isna()
+            existing = method_rows.any()
+            if existing and (not missing.any() or (nosteer_df is None and steer_method != "NoSteer")):
                 continue
-
             print(f"Evaluating {model} with {steer_method} on UltrafeedbackBinarized ...")
-
-            # Load data
-            df = pd.read_json(file_path, orient = "records", lines=True)
-            prompts, outputs = df.prompt.tolist(), df.output.tolist()
-
-            # Reward evaluation
-            rewards = self.evaluate_with_reward_model(prompts, outputs, args.batch_size)
-            rm_mean = np.nanmean(rewards)
-            rm_p90 = float(np.quantile(rewards, 0.90))
+            df = nosteer_df if file_path == nosteer_file else self.read_outputs(file_path)
+            if df is None or df.empty:
+                print(f"Warning: Skipping empty output {file_path}")
+                continue
+            rewards = None
+            if not existing:
+                rewards = self.scores_for_file(df, detail_dir / file_path.name, args.batch_size)
 
             # Win-rate vs NoSteer
             rm_win_vs_nosteer = float('nan')
-            if steer_method != "NoSteer" and len(nosteer_outputs) > 0:
-                # Match NoSteer outputs using normalized prompts
-                nosteer_matched = []
-                current_matched = []
-                matched_prompts = []
-                for p, out in zip(prompts, outputs):
-                    key = normalize_prompt(p)
-                    if key in nosteer_outputs:
-                        nosteer_matched.append(nosteer_outputs[key])
-                        current_matched.append(out)
-                        matched_prompts.append(p)
-
-                if len(nosteer_matched) > 0:
-                    rm_win_vs_nosteer = self.reward_model_win_rate(
-                        matched_prompts, current_matched, nosteer_matched, batch_size=args.batch_size
-                    )
-                    print(f"→ NoSteer comparison: {len(nosteer_matched)} matched samples, win-rate: {rm_win_vs_nosteer:.4f}")
+            if steer_method == "NoSteer":
+                nosteer_rewards = rewards
+                rm_win_vs_nosteer = 0.5
+            elif nosteer_df is not None:
+                if len(nosteer_outputs) == len(nosteer_df) and df.prompt.equals(nosteer_df.prompt):
+                    # Identical prompts and batch order: reuse the single-response rewards.
+                    if nosteer_rewards is None:
+                        nosteer_rewards = self.scores_for_file(nosteer_df, detail_dir / nosteer_file.name, args.batch_size)
+                    if rewards is None:
+                        rewards = self.scores_for_file(df, detail_dir / file_path.name, args.batch_size)
+                    rm_win_vs_nosteer = self.win_rate_from_scores(rewards, nosteer_rewards)
                 else:
-                    print("→ Warning: No matching NoSteer outputs found")
-            elif steer_method == "NoSteer":
-                rm_win_vs_nosteer = 0.5  # Self-comparison
-                print("→ NoSteer vs NoSteer: 0.5 (baseline)")
+                    pairs = [(p, out, nosteer_outputs[key]) for p, out in zip(df.prompt, df.output, strict=True)
+                             if (key := normalize_prompt(p)) in nosteer_outputs]
+                    if pairs:
+                        prompts, current, reference = map(list, zip(*pairs))
+                        rm_win_vs_nosteer = self.reward_model_win_rate(prompts, current, reference, args.batch_size)
+                    else:
+                        print("Warning: No matching NoSteer outputs found")
 
-            # Save detailed results
-            detailed_eval_results_df = df.copy()
-            detailed_eval_results_df['reward'] = rewards
-            detailed_eval_results_dir = eval_path.parent.parent / "detailed_eval_results" / model
-            detailed_eval_results_dir.mkdir(parents = True, exist_ok = True)
-            detailed_eval_results_df.to_json(
-                detailed_eval_results_dir / f"{model}-{steer_method}-UltrafeedbackBinarized-seed{args.seed}.jsonl",
-                orient = "records",
-                lines = True
-            )
-
-            # Add summary to evaluation DataFrame
-            eval_df.loc[len(eval_df)] = [
-                model, steer_method, rm_mean, rm_p90, rm_win_vs_nosteer
-            ]
-
-            eval_df = eval_df.sort_values(by = "Steering Method", key = lambda x: x.map(get_steer_sort_key))
-
-            # Print results
-            print(f"Average RM Mean: {rm_mean:.4f}")
-            print(f"RM P90: {rm_p90:.4f}")
+            if existing:
+                if pd.isna(rm_win_vs_nosteer):
+                    continue
+                eval_df.loc[missing, WIN_RATE] = rm_win_vs_nosteer
+            else:
+                eval_df.loc[len(eval_df)] = [
+                    model, steer_method, np.nanmean(rewards), float(np.quantile(rewards, 0.90)), rm_win_vs_nosteer
+                ]
             print(f"RM Win-Rate vs NoSteer: {rm_win_vs_nosteer:.4f}")
-
-            eval_df.to_csv(eval_path, index=False)
-
-        eval_df = eval_df.sort_values(by = "Steering Method", key = lambda x: x.map(get_steer_sort_key))
-        eval_df.to_csv(eval_path, index = False)
+            temporary = eval_path.with_suffix(".tmp")
+            eval_df.sort_values(by="Steering Method", key=lambda x: x.map(get_steer_sort_key)).to_csv(temporary, index=False)
+            temporary.replace(eval_path)
 
 
 def main() -> None:
     """Main evaluation function."""
     args = parse_args()
 
-    output_dir = get_project_dir() / "results" / "ultrafeedback"
+    output_dir = args.output_dir or get_project_dir() / "results" / "ultrafeedback"
     raw_result_dir = output_dir / "raw_outputs"
     eval_path = output_dir / "eval_results" / "stat_results" / f"{args.model}-l{args.layer_idx}-UltrafeedbackBinarized-seed{args.seed}.csv"
     eval_path.parent.mkdir(parents = True, exist_ok = True)

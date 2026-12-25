@@ -9,6 +9,10 @@ dataset: truthfulqa
 layer_idx: 13
 batch_size: 10
 seed: 42
+dtype: float32
+data_dir: null
+output_dir: null
+resteer_stage: fit_generate
 
 hydra:
   run:

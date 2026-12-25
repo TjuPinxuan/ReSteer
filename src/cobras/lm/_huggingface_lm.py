@@ -30,6 +30,9 @@ class HuggingFaceLM:
         steer_layer_idx: Optional[int] = None,
         device: Optional[str] = None,
         dtype: torch.dtype = torch.float32,
+        *,
+        model_load_kwargs: dict | None = None,
+        steer_compute_dtype: torch.dtype | None = None,
     ):
         # set device and dtype
         if device is None:
@@ -37,6 +40,7 @@ class HuggingFaceLM:
 
         self.device = device
         self.dtype = dtype
+        self.steer_compute_dtype = steer_compute_dtype
 
         model_path = (
             _FULL_LLM_NAMES[model_name]
@@ -44,22 +48,20 @@ class HuggingFaceLM:
             else model_name
         )
 
-        # Use HF layer sharding only when explicitly requested.
-        if device == "auto":
-            device_map = "auto"
-        else:
-            device_map = None
+        # An explicit placement map lets HF load into its final device
+        # without first constructing a full model on the CPU.
+        load_options = {
+            "device_map": "auto" if device == "auto" else None,
+            "torch_dtype": self.dtype,
+            **(model_load_kwargs or {}),
+        }
 
         # set model
         self.model: PreTrainedModel = AutoModelForCausalLM.from_pretrained(
-            model_path,
-            device_map=device_map,
-            torch_dtype=self.dtype,
-            # trust_remote_code=True,
+            model_path, **load_options,
         )
 
-        # If not using device_map="auto", manually move full model to target device.
-        if device != "auto":
+        if load_options["device_map"] is None and device != "auto":
             self.model.to(device)
 
         self.model.eval()
@@ -423,7 +425,7 @@ class HuggingFaceLM:
         hidden, reassemble = _extract_and_set_hidden(output)
         batch_idx = torch.arange(hidden.shape[0], device = hidden.device)
         hidden = hidden.clone()
-        hidden[batch_idx, steer_position_idx] = self.steer_model.steer(
+        hidden[batch_idx, steer_position_idx] = self._steer_activations(
             hidden[batch_idx, steer_position_idx], **steer_kwargs
         )
         return reassemble(hidden)
@@ -444,9 +446,15 @@ class HuggingFaceLM:
         hidden = hidden.clone()
         for pos in range(steer_start_idx, S):
             h = hidden[batch_idx, pos]
-            hidden[batch_idx, pos] = self.steer_model.steer(h, **steer_kwargs)
+            hidden[batch_idx, pos] = self._steer_activations(h, **steer_kwargs)
         return reassemble(hidden)
     
+    def _steer_activations(self, hidden: Tensor, **kwargs) -> Tensor:
+        if self.steer_compute_dtype is None:
+            return self.steer_model.steer(hidden, **kwargs)
+        # NumPy/scikit-learn and the FFT-based steering methods need FP32.
+        return self.steer_model.steer(hidden.to(self.steer_compute_dtype), **kwargs).to(hidden.dtype)
+
     def _get_target_layer(self) -> nn.Module:
         if isinstance(self.model, GPTNeoXForCausalLM):
             return self.model.gpt_neox.layers[self.steer_layer_idx]

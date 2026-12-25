@@ -46,13 +46,10 @@ class KernelClassifier(nn.Module):
         return (self.predict(X) == y).float().mean().item()
     
     def density_ratio(self, X: Tensor) -> Tensor:
-        assert self.fitted, 'RFFClassifier is not fitted'
-        self.kernel.to(X.device)
-        Z = self.rff.transform(X)
-        return (Z @ self.coef + self.intercept).exp() * self.dre_coeff
+        return self.log_dre(X).exp()
     
     def log_dre(self, X: Tensor) -> Tensor:
-        assert self.fitted, 'RFFClassifier is not fitted'
+        assert self.fitted, 'KernelClassifier is not fitted'
         Z = self.kernel.transform(X)
         return Z @ self.coef + self.intercept + np.log(self.dre_coeff)
     

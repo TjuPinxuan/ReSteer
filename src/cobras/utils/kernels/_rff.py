@@ -89,9 +89,9 @@ class RFF(nn.Module):
         if self.sigma == 'median':
             n_samples = min(1000, X.shape[0])
             X_sampled = X[torch.randperm(X.shape[0])[:n_samples]]
-            cdist = torch.tril(torch.cdist(X_sampled, X_sampled))
-            median = torch.median(cdist[cdist != 0].flatten())
-            return median / 2**0.5
+            distances = torch.pdist(X_sampled)
+            nonzero = distances[distances > 0]
+            return nonzero.median() / 2**0.5 if nonzero.numel() else 1.0
         elif self.sigma == 'scale':
             return (X.shape[1] / 2)**0.5 * X.std()
         else:

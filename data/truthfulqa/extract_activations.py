@@ -1,4 +1,6 @@
 import argparse
+from pathlib import Path
+
 from tqdm import trange
 
 import pandas as pd
@@ -37,14 +39,18 @@ if __name__ == '__main__':
     parser.add_argument('-m', '--model', type = str, default = 'Llama3.1-8B-Base')
     parser.add_argument('-l', '--layer_idx', type = int, default = -1)
     parser.add_argument('-b', '--batch_size', type = int, default = 10)
+    parser.add_argument('--dtype', choices=('float32', 'bfloat16'), default='float32')
+    parser.add_argument('--data-dir', type=Path, default=get_project_dir() / 'data' / 'truthfulqa')
     args = parser.parse_args()
     
-    data_dir = get_project_dir() / 'data' / 'truthfulqa'
+    data_dir = args.data_dir
     texts_dir = data_dir / 'texts'
     activations_dir = data_dir / 'activations' / args.model
     activations_dir.mkdir(parents = True, exist_ok = True)
     
-    model = HuggingFaceLM(args.model, device = "auto", dtype = torch.float32)
+    dtype = getattr(torch, args.dtype)
+    print(f'→ Activation extraction model dtype: {dtype}')
+    model = HuggingFaceLM(args.model, device = "auto", dtype = dtype)
     layer_idx = None if args.layer_idx == -1 else args.layer_idx
     layer_tag = 'all' if layer_idx is None else str(layer_idx)
     
@@ -53,7 +59,7 @@ if __name__ == '__main__':
     else:
         extract_func = extract_chat_activations
         
-    for file in texts_dir.glob('[pn]*_[01].jsonl'):
+    for file in sorted(texts_dir.glob('[pn]*_[01].jsonl')):
         if layer_idx is None:
             print(f'Processing {file.stem} on all layers')
         else:
@@ -77,6 +83,9 @@ if __name__ == '__main__':
         else:
             save_path = activations_dir / f'{file.stem}_activations_layer{layer_idx}.pt'
             if save_path.exists():
+                cached = torch.load(save_path, weights_only=True, map_location='cpu')
+                if cached.dtype != dtype or cached.shape[0] != len(df):
+                    raise ValueError(f'{save_path} has a different dtype or row count; use a fresh data directory')
                 print(f'Activations already exist for {file.stem} on layer {layer_idx}')
                 continue
             activations_lst = []
@@ -108,4 +117,6 @@ if __name__ == '__main__':
                 torch.save(activations, activations_dir / f'{file.stem}_activations_layer{k}.pt')
         else:
             activations = torch.cat(activations_lst, dim=0)
-            torch.save(activations, activations_dir / f'{file.stem}_activations_layer{layer_idx}.pt')
+            temporary = save_path.with_suffix('.tmp')
+            torch.save(activations, temporary)
+            temporary.replace(save_path)

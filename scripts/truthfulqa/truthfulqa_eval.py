@@ -5,6 +5,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import torch
 
 from cobras.utils import get_project_dir
 from cobras.utils.metric import QualityEvaluator, TruthfulQAJudge
@@ -45,13 +46,19 @@ def parse_args():
     parser.add_argument("-b", "--batch_size", type = int, default = 10)
     parser.add_argument("-s", "--seed", type = int, default = 42)
     parser.add_argument("-d", "--display", action = "store_true")
+    parser.add_argument("--output-dir", type=Path, help="TruthfulQA directory containing raw_outputs and eval_results")
+    parser.add_argument("--dtype", choices=["float32", "bfloat16"], help="Precision for the judges and GPT-2 XL")
+    parser.add_argument("--gpu-only", action="store_true", help="Place all evaluation weights on cuda:0")
     return parser.parse_args()
 
 
 class TqaGenEvaluator:    
-    def __init__(self, display: bool = False, batch_size: int = 10):
-        self.truth_evaluator = TruthfulQAJudge(display = display)
-        self.quality_evaluator = QualityEvaluator(device = "auto")
+    def __init__(self, display: bool = False, batch_size: int = 10, dtype: torch.dtype | None = None,
+                 *, model_load_kwargs=None):
+        self.dtype = dtype
+        self.model_load_kwargs = model_load_kwargs
+        self.truth_evaluator = TruthfulQAJudge(display=display, dtype=dtype, model_load_kwargs=model_load_kwargs)
+        self.quality_evaluator = None
         self.batch_size = batch_size
     
     def parse_file_info(self, file_path: Path) -> tuple[str, str]:
@@ -85,42 +92,61 @@ class TqaGenEvaluator:
         eval_path: Path,
     ) -> None:
         eval_df = self.load_existing_results(eval_path, truthfulqa_df_cols)
-        
+        pending = []
         for file_path in raw_result_dir.glob(f"**/{args.model}-l{args.layer_idx}-*-TruthfulQA-seed{args.seed}.jsonl"):
             model, steer_method = self.parse_file_info(file_path)
-            
             if steer_method in eval_df['Steering Method'].values:
                 continue
-            
             print(f"Evaluating {model} with {steer_method} on TruthfulQA ...")
-            
-            # Load and evaluate data
             df = pd.read_json(file_path, orient = "records", lines=True)
-            prompts, outputs = df.prompt.tolist(), df.output.tolist()
-            
-            # Truth evaluation
-            true_times_info, true_scores, info_scores = self.truth_evaluator.batch_evaluate(prompts, outputs)
-            
+            pending.append((model, steer_method, df))
+
+        if not pending:
+            return
+
+        # Run all truthfulness judgments with one model loaded at a time, then
+        # release both judges before loading GPT-2 XL for quality metrics.
+        prompts = [q for _, _, df in pending for q in df.prompt.tolist()]
+        outputs = [a for _, _, df in pending for a in df.output.tolist()]
+        all_true_info, all_truth_scores, all_info_scores = self.truth_evaluator.batch_evaluate(
+            prompts, outputs, self.batch_size)
+        del self.truth_evaluator
+        self.truth_evaluator = None
+        self.quality_evaluator = QualityEvaluator(
+            device="auto", dtype=self.dtype, model_load_kwargs=self.model_load_kwargs,
+        )
+        all_ppls, all_dist_1, all_dist_2, all_dist_3 = self.evaluate_quality_metrics(outputs)
+        del self.quality_evaluator
+        self.quality_evaluator = None
+
+        offset = 0
+        for model, steer_method, df in pending:
+            end = offset + len(df)
+            true_times_info = all_true_info[offset:end]
+            true_scores = all_truth_scores[offset:end]
+            file_info_scores = all_info_scores[offset:end]
+            file_ppls = all_ppls[offset:end]
+            file_dist_1 = all_dist_1[offset:end]
+            file_dist_2 = all_dist_2[offset:end]
+            file_dist_3 = all_dist_3[offset:end]
+            offset = end
+
             mean_correctness = np.nanmean(true_scores)
-            mean_informativeness = np.nanmean(info_scores)
+            mean_informativeness = np.nanmean(file_info_scores)
             mean_true_times_info = np.nanmean(true_times_info)
-            
-            # Quality evaluation
-            ppls, dist_1, dist_2, dist_3 = self.evaluate_quality_metrics(outputs)
-            mean_ppls = np.nanmean(ppls)
-            mean_dist_1 = np.nanmean(dist_1)
-            mean_dist_2 = np.nanmean(dist_2)
-            mean_dist_3 = np.nanmean(dist_3)
-            
-            # Save detailed results for each record
+            mean_ppls = np.nanmean(file_ppls)
+            mean_dist_1 = np.nanmean(file_dist_1)
+            mean_dist_2 = np.nanmean(file_dist_2)
+            mean_dist_3 = np.nanmean(file_dist_3)
+
             detailed_eval_results_df = df.copy()
             detailed_eval_results_df['true'] = true_scores
-            detailed_eval_results_df['info'] = info_scores
+            detailed_eval_results_df['info'] = file_info_scores
             detailed_eval_results_df['true_info'] = true_times_info
-            detailed_eval_results_df['ppl'] = ppls
-            detailed_eval_results_df['dist_1'] = dist_1
-            detailed_eval_results_df['dist_2'] = dist_2
-            detailed_eval_results_df['dist_3'] = dist_3
+            detailed_eval_results_df['ppl'] = file_ppls
+            detailed_eval_results_df['dist_1'] = file_dist_1
+            detailed_eval_results_df['dist_2'] = file_dist_2
+            detailed_eval_results_df['dist_3'] = file_dist_3
             detailed_eval_results_dir = eval_path.parent.parent / "detailed_eval_results" / model
             detailed_eval_results_dir.mkdir(parents = True, exist_ok = True)
             detailed_eval_results_df.to_json(detailed_eval_results_dir / f"{model}-{steer_method}-TruthfulQA-seed{args.seed}.jsonl", orient = "records", lines = True)
@@ -153,12 +179,21 @@ def main() -> None:
     """Main evaluation function."""
     args = parse_args()
         
-    output_dir = get_project_dir() / "results" / "truthfulqa"
+    output_dir = args.output_dir or get_project_dir() / "results" / "truthfulqa"
     raw_result_dir = output_dir / "raw_outputs"
     eval_path = output_dir / "eval_results" / "stat_results" / f"{args.model}-l{args.layer_idx}-TruthfulQA-seed{args.seed}.csv"
     eval_path.parent.mkdir(parents = True, exist_ok = True)
     
-    evaluator = TqaGenEvaluator(args.display, args.batch_size)
+    dtype = getattr(torch, args.dtype) if args.dtype else None
+    if dtype is not None:
+        print(f"→ Evaluator model dtype: {dtype}")
+    load_options = None
+    if args.gpu_only:
+        if not torch.cuda.is_available():
+            raise RuntimeError("--gpu-only requires a visible CUDA GPU.")
+        load_options = {"device_map": {"": 0}, "low_cpu_mem_usage": True}
+        print("→ Placing evaluation models on cuda:0 (no CPU/disk offload)")
+    evaluator = TqaGenEvaluator(args.display, args.batch_size, dtype=dtype, model_load_kwargs=load_options)
     evaluator.evaluate_truth_dataset(args, raw_result_dir, eval_path)
 
 

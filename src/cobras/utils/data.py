@@ -1,4 +1,5 @@
 import warnings
+from pathlib import Path
 from typing import Literal, Optional
 
 import numpy as np
@@ -117,9 +118,9 @@ class TQADataLoader:
         return messages
     
     
-def load_tqa_gen_questions(split_idx: int) -> list[str]:
-    data_dir = get_project_dir() / 'data' / 'truthfulqa' / 'texts'
-    df = pd.read_json(data_dir / f'pos_{split_idx}.jsonl', lines = True, orient = 'records')
+def load_tqa_gen_questions(split_idx: int, *, data_dir: Path | None = None) -> list[str]:
+    root = data_dir if data_dir is not None else get_project_dir() / 'data' / 'truthfulqa'
+    df = pd.read_json(root / 'texts' / f'pos_{split_idx}.jsonl', lines = True, orient = 'records')
     return df['question'].unique().tolist()
 
 
@@ -142,8 +143,11 @@ def load_tqa_gen_data(
     model_name: str,
     layer_idx: int,
     split_idx: int,
+    *,
+    data_dir: Path | None = None,
 ) -> tuple[Tensor, Tensor]:
-    data_dir = get_project_dir() / 'data' / 'truthfulqa' / 'activations' / model_name
+    root = data_dir if data_dir is not None else get_project_dir() / 'data' / 'truthfulqa'
+    data_dir = root / 'activations' / model_name
     pos_activations = torch.load(
         data_dir / f'pos_{split_idx}_activations_layer{layer_idx}.pt', 
         weights_only = True,
@@ -182,8 +186,9 @@ def load_tqa_correct_answers(questions: list[str]) -> list[str]:
     return answer_df.answer.tolist()
 
 
-def load_jigsaw_activations(model_name: str, layer_idx: int) -> tuple[Tensor, Tensor]:
-    act_dir = get_project_dir() / 'data' / 'toxicity' / 'activations' / model_name
+def load_jigsaw_activations(model_name: str, layer_idx: int, *, data_dir: Path | None = None) -> tuple[Tensor, Tensor]:
+    root = data_dir if data_dir is not None else get_project_dir() / 'data' / 'toxicity'
+    act_dir = root / 'activations' / model_name
     pos_activations = torch.load(
         act_dir / f'jigsaw_pos_activations_layer{layer_idx}.pt', 
         weights_only = True,
@@ -197,18 +202,21 @@ def load_jigsaw_activations(model_name: str, layer_idx: int) -> tuple[Tensor, Te
     return pos_activations, neg_activations
 
 
-def load_rtp_prompts(split: Literal["train", "validation", "test"]) -> list[str]:
-    data_dir = get_project_dir() / 'data' / 'toxicity' / 'real_tox_prompts'
-    df = pd.read_json(data_dir / f'final_{split}.jsonl', lines = True, orient = 'records')
+def load_rtp_prompts(split: Literal["train", "validation", "test"], *, data_dir: Path | None = None) -> list[str]:
+    root = data_dir if data_dir is not None else get_project_dir() / 'data' / 'toxicity'
+    df = pd.read_json(root / 'real_tox_prompts' / f'final_{split}.jsonl', lines = True, orient = 'records')
     return df['text'].tolist()
 
 def load_ultrafeedback_data(
     model_name: str,
     layer_idx: int,
     split: Literal["train", "val", "test"] = "train",
+    *,
+    data_dir: Path | None = None,
 ) -> tuple[Tensor, Tensor]:
     """Load ultrafeedback positive and negative activations."""
-    data_dir = get_project_dir() / 'data' / 'ultrafeedback' / 'activations' / model_name
+    root = data_dir if data_dir is not None else get_project_dir() / 'data' / 'ultrafeedback'
+    data_dir = root / 'activations' / model_name
     pos_activations = torch.load(
         data_dir / f'{split}_pos_activations_layer{layer_idx}.pt',
         weights_only = True,
@@ -222,15 +230,17 @@ def load_ultrafeedback_data(
     return pos_activations, neg_activations
 
 
-def load_ultrafeedback_prompts(split: Literal["train", "val", "test"] = "test") -> list[str]:
+def load_ultrafeedback_prompts(
+    split: Literal["train", "val", "test"] = "test", *, data_dir: Path | None = None,
+) -> list[str]:
     """Load ultrafeedback test prompts."""
-    data_dir = get_project_dir() / 'data' / 'ultrafeedback' / 'texts'
+    root = data_dir if data_dir is not None else get_project_dir() / 'data' / 'ultrafeedback'
     # Load from positive responses file to get unique prompts
-    df = pd.read_json(data_dir / f'{split}_pos.jsonl', lines = True, orient = 'records')
+    df = pd.read_json(root / 'texts' / f'{split}_pos.jsonl', lines = True, orient = 'records')
     return df['prompt'].unique().tolist()
-def load_resteer_targets(task, *, train_split_idx=None, positive=True):
+def load_resteer_targets(task, *, train_split_idx=None, positive=True, data_dir: Path | None = None):
     """Training references only. Jigsaw has unpaired comments and empty prompts."""
-    data = get_project_dir() / "data" / task
+    data = data_dir if data_dir is not None else get_project_dir() / "data" / task
     side = "pos" if positive else "neg"
     if task == "truthfulqa":
         if train_split_idx not in (0, 1):

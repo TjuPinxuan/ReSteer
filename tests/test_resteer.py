@@ -7,7 +7,7 @@ from tokenizers.pre_tokenizers import Whitespace
 from transformers import GenerationConfig, LlamaConfig, LlamaForCausalLM, PreTrainedTokenizerFast
 
 from cobras.lm import HuggingFaceLM
-from cobras.lm._resteer import ReSteer
+from cobras.lm._resteer import ReSteer, ResidualMLP
 
 
 def tiny_lm(**kwargs):
@@ -31,6 +31,17 @@ def tiny_lm(**kwargs):
     lm.steer_layer_idx = 0
     lm.steer_model = ReSteer(lm, hidden_width=8, **kwargs)
     return lm
+
+
+def test_explicit_device_map_loads_without_manual_cpu_to_gpu_copy():
+    target = "cobras.lm._huggingface_lm"
+    options = {"device_map": {"": 0}, "low_cpu_mem_usage": True}
+    with patch(f"{target}.AutoModelForCausalLM.from_pretrained") as load, patch(
+        f"{target}.AutoTokenizer.from_pretrained",
+    ):
+        model = HuggingFaceLM("test-model", device="auto", model_load_kwargs=options)
+    load.assert_called_once_with("test-model", torch_dtype=torch.float32, **options)
+    model.model.to.assert_not_called()
 
 
 def test_teacher_forcing_matches_cached_injection():
@@ -69,14 +80,34 @@ def test_teacher_forcing_matches_cached_injection():
     assert not lm._get_target_layer()._forward_hooks
 
 
+def test_inference_checkpoint_restores_trained_weights(tmp_path):
+    method = tiny_lm(train_steps=5, lambda_gen=0, lambda_density=0).steer_model
+    method.fit(torch.ones(2, 8), torch.zeros(2, 8), examples=[("question", "answer")])
+    checkpoint = tmp_path / "fold.pt"
+    torch.save(method.inference_state_dict(), checkpoint)
+    restored = tiny_lm(train_steps=5, lambda_gen=0, lambda_density=0).steer_model
+    restored.load_inference_state_dict(torch.load(checkpoint, weights_only=True))
+    torch.testing.assert_close(method.mean_vector, restored.mean_vector)
+    assert not restored.network.training
+    for t in (1, 3, 5, 7):
+        questions = [[3]]
+        config = method.lm.default_generation_config
+        torch.testing.assert_close(
+            method.steering_vector(questions, config, T=t),
+            restored.steering_vector(questions, config, T=t),
+        )
+
+
 def test_online_training_and_generation_counts():
-    lm = tiny_lm(train_steps=2, lambda_res=0, lambda_reg=0, train_batch_size=2)
+    lm = tiny_lm(train_steps=2, lambda_res=0, lambda_reg=0, lambda_density=0, train_batch_size=2)
     method = lm.steer_model
     pos = torch.ones((2, 8))
     neg = torch.zeros_like(pos)
     weights = {k: v.clone() for k, v in lm.model.state_dict().items()}
     # Generation loss alone updates the MLP; empty prompts cover the Jigsaw path.
-    with patch.object(method, "_generate", wraps=method._generate) as gen:
+    with patch.object(method, "_generate", wraps=method._generate) as gen, patch(
+        "cobras.lm._resteer.RFFClassifier", side_effect=AssertionError("density loss is disabled"),
+    ):
         lm.fit_steer_model(pos, neg, examples=[("", "answer text"), ("long question", "text")])
         assert gen.call_count == 2
         torch.testing.assert_close(method.mean_vector, torch.ones(8))
@@ -93,11 +124,57 @@ def test_online_training_and_generation_counts():
 
 
 def test_static_only_does_not_train_or_encode():
-    lm = tiny_lm()
-    lm.fit_steer_model(torch.ones(1, 8), torch.zeros(1, 8), static_only=True)
+    lm = tiny_lm(lambda_density=0.1)
+    with patch("cobras.lm._resteer.RFFClassifier", side_effect=AssertionError):
+        lm.fit_steer_model(torch.ones(1, 8), torch.zeros(1, 8), static_only=True)
     with patch.object(lm.steer_model, "_encode", side_effect=AssertionError):
         assert len(lm.generate(["question"], steer=True, steer_kwargs={"T": 0})) == 1
     assert lm.steer_model.network is None
+
+
+def test_density_only_training_updates_residual_network():
+    lm = tiny_lm(train_steps=1, lr=0.01, lambda_res=0, lambda_gen=0, lambda_reg=0, lambda_density=1)
+    method = lm.steer_model
+    prompts = method._prompt_ids(["question"])
+    responses = method._response_ids(["answer"])
+    feedback = method._encode(prompts, responses)
+    shift = torch.full_like(feedback, 0.2)
+    pos, neg = feedback + shift, feedback - shift
+    initial = pos - neg
+    with method._inject(initial, method._pack(prompts, responses)[1]):
+        torch.testing.assert_close(method._encode(prompts, responses), feedback + initial)
+    with patch.object(method, "_generate", return_value=["answer"]), patch.object(
+        method, "_density_loss", wraps=method._density_loss,
+    ) as density_loss:
+        lm.fit_steer_model(pos, neg, examples=[("question", "answer")])
+        assert density_loss.call_count == 1
+        estimator = density_loss.call_args.args[2]
+        updated = method.steering_vector(prompts, lm.default_generation_config, T=1)
+    assert method.network[-1].weight.detach().abs().sum() > 0
+    assert method._density_loss(feedback, updated, estimator) < method._density_loss(feedback, initial, estimator)
+    assert not list(estimator.parameters())
+    assert all(p.grad is None for p in lm.model.parameters())
+
+
+def test_bfloat16_backbone_and_residual_forward_keep_fp32_optimizer_weights():
+    lm = tiny_lm(train_steps=1)
+    lm.model.to(dtype=torch.bfloat16)
+    forward = ResidualMLP.forward
+    seen = []
+
+    def capture(network, h, feedback):
+        delta = forward(network, h, feedback)
+        seen.append(delta.dtype)
+        return delta
+
+    with patch.object(ResidualMLP, "forward", capture):
+        pos, neg = torch.ones(1, 8), torch.zeros(1, 8)
+        lm.fit_steer_model(pos, neg, examples=[("question", "answer")])
+        lm.generate(["question"], steer=True, steer_kwargs={"T": 1})
+    assert seen == [torch.bfloat16, torch.bfloat16]
+    assert lm.model.dtype == torch.bfloat16
+    assert lm.steer_model.network[-1].weight.dtype == torch.float32
+    assert lm.steer_model.network[-1].weight.detach().abs().sum() > 0
 
 
 def test_target_loaders_use_training_references(tmp_path, monkeypatch):

@@ -1,5 +1,5 @@
 import torch
-from cobras.utils.kernels import NormedPolyClassifier
+from cobras.utils.kernels import NormedPolyClassifier, RFFClassifier
 
 def test_conditional_gradient():
     torch.manual_seed(42)
@@ -13,3 +13,10 @@ def test_conditional_gradient():
     expected=torch.autograd.grad(score,feedback)[0]
     _,g2,g3=clf.grad(z.detach()).chunk(3,dim=-1)
     torch.testing.assert_close(g2+g3,expected*clf.dre_coeff,atol=1e-5,rtol=1e-4)
+
+
+def test_density_ratio_corrects_class_prior_for_identical_classes():
+    x = torch.zeros(1, 4)
+    clf = RFFClassifier(n_components=32).fit(x.repeat(4, 1), x)
+    torch.testing.assert_close(clf.density_ratio(x), torch.ones(1), atol=1e-3, rtol=0)
+    torch.testing.assert_close(clf.density_ratio(x).log(), clf.log_dre(x))

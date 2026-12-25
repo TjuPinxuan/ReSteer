@@ -1,11 +1,15 @@
 """Online residual steering with a frozen causal LM (ReSteer §5.2)."""
 
 from contextlib import contextmanager
+from math import isfinite
 from numbers import Integral
 
 import torch
 from torch import nn
+from torch.nn.functional import softplus
 from tqdm import trange
+
+from ..utils.kernels import RFFClassifier
 
 
 class ResidualMLP(nn.Sequential):
@@ -34,9 +38,9 @@ def update_count(value, minimum=0):
 
 class ReSteer:
     def __init__(
-        self, lm, *, train_steps=3, alpha=0.25, hidden_width=1024, lr=1e-4,
-        lambda_res=1.0, lambda_gen=1.0, lambda_reg=0.01, epochs=1,
-        train_batch_size=1, max_train_samples=None, max_target_tokens=256,
+        self, lm, *, train_steps=3, alpha=1.0, hidden_width=1024, lr=1e-4,
+        lambda_res=0.1, lambda_gen=1.0, lambda_reg=0.01, epochs=1,
+        train_batch_size=1, max_train_samples=None, max_target_tokens=256, lambda_density=0.1,
     ):
         self.lm = lm
         self.train_steps = update_count(train_steps, 1)
@@ -46,14 +50,16 @@ class ReSteer:
         self.lambda_res = lambda_res
         self.lambda_gen = lambda_gen
         self.lambda_reg = lambda_reg
+        self.lambda_density = lambda_density
         self.epochs = update_count(epochs, 1)
         self.train_batch_size = update_count(train_batch_size, 1)
         self.max_train_samples = None if max_train_samples is None else update_count(max_train_samples, 1)
         self.max_target_tokens = update_count(max_target_tokens, 1)
         self.mean_vector = None
         self.network = None
-        if min(lambda_res, lambda_gen, lambda_reg) < 0 or not any((lambda_res, lambda_gen, lambda_reg)):
-            raise ValueError("ReSteer requires nonnegative loss weights and at least one nonzero weight.")
+        weights = (lambda_res, lambda_gen, lambda_reg, lambda_density)
+        if not all(isfinite(w) and w >= 0 for w in weights) or not any(weights):
+            raise ValueError("ReSteer requires finite nonnegative loss weights and at least one nonzero weight.")
         lm.model.requires_grad_(False).eval()
 
     def _prompt_ids(self, prompts):
@@ -156,6 +162,19 @@ class ReSteer:
                 **inputs, position_ids=self._position_ids(inputs), labels=labels, use_cache=False,
             ).loss
 
+    @staticmethod
+    def _density_loss(feedback, vector, estimator):
+        # On fixed response tokens, the last-token output of the hooked block
+        # is its unsteered activation plus the current full steering vector.
+        return softplus(-estimator.log_dre(feedback + vector)).mean()
+
+    def _predict_delta(self, h, feedback):
+        if getattr(self.lm.model, "dtype", None) == torch.bfloat16:
+            # Run the MLP forward in mixed precision without quantizing the AdamW updates.
+            with torch.autocast(device_type=h.device.type, dtype=torch.bfloat16):
+                return self.network(h, feedback).float()
+        return self.network(h, feedback)
+
     def fit(self, pos_X, neg_X, *, examples=None, static_only=False):
         if not len(pos_X) or not len(neg_X):
             raise ValueError("ReSteer needs both positive and negative activations.")
@@ -166,6 +185,13 @@ class ReSteer:
         if static_only:
             self.network = None
             return
+        density_estimator = None
+        if self.lambda_density:
+            # Keep the online batch order and initial MLP seed comparable to lambda_density=0.
+            with torch.random.fork_rng(devices=[]):
+                density_estimator = RFFClassifier(n_components=512).fit(
+                    pos_X.detach().float().cpu(), neg_X.detach().float().cpu(),
+                )
         order = torch.randperm(len(examples)).tolist()
         if self.max_train_samples is not None:
             order = order[:self.max_train_samples]
@@ -184,31 +210,57 @@ class ReSteer:
                 if not all(targets):
                     raise ValueError("ReSteer targets must contain at least one response token.")
                 h = self._encode(prompts)
-                h_gt = self._encode(prompts, targets)
+                h_gt = self._encode(prompts, targets) if self.lambda_res else None
                 if optimizer is None:
                     self.network = ResidualMLP(dim, self.hidden_width).to(h.device)
                     optimizer = torch.optim.AdamW(self.network.parameters(), lr=self.lr)
+                    if density_estimator is not None:
+                        density_estimator.to(h.device)
                 initial = self.mean_vector.to(h).expand_as(h)
                 vector = initial
                 optimizer.zero_grad(set_to_none=True)
                 batch_loss = 0.0
+                batch_density = 0.0
                 for _ in range(self.train_steps):
                     generated = self._generate(prompts, vector, self.lm.default_generation_config)
                     feedback = self._encode(prompts, self._response_ids(generated))
-                    delta = self.network(h, feedback)
+                    delta = self._predict_delta(h, feedback)
                     vector = vector.detach() + self.alpha * delta
-                    residual = (delta - (h_gt - feedback)).square().mean()
-                    reg = (vector - initial).square().mean()
-                    loss = self.lambda_res * residual + self.lambda_reg * reg
+                    loss = 0.0
+                    if self.lambda_res:
+                        loss = loss + self.lambda_res * (delta - (h_gt - feedback)).square().mean()
+                    if self.lambda_reg:
+                        loss = loss + self.lambda_reg * (vector - initial).square().mean()
                     if self.lambda_gen:
                         gen = self._generation_loss(prompts, targets, vector)
                         loss = loss + self.lambda_gen * gen.to(h.device)
+                    if density_estimator is not None:
+                        density = self._density_loss(feedback, vector, density_estimator)
+                        loss = loss + self.lambda_density * density
+                        batch_density += density.detach().item() / self.train_steps
                     # No cross-round BPTT; avoid retaining the LM graphs across rounds.
                     (loss / self.train_steps).backward()
                     batch_loss += loss.detach().item() / self.train_steps
                 optimizer.step()
-                progress.set_postfix(loss=f"{batch_loss:.4f}")
+                metrics = {"loss": f"{batch_loss:.4f}"}
+                if density_estimator is not None:
+                    metrics["density"] = f"{batch_density:.4f}"
+                progress.set_postfix(metrics)
         self.network.eval()
+
+    def inference_state_dict(self):
+        """Export just the fitted steering state, not the frozen language model."""
+        if self.mean_vector is None or self.network is None:
+            raise RuntimeError("Fit the ReSteer network before saving it.")
+        return {"mean_vector": self.mean_vector.detach().cpu(),
+                "network": {k: v.detach().cpu() for k, v in self.network.state_dict().items()}}
+
+    def load_inference_state_dict(self, state):
+        mean_vector = state["mean_vector"]
+        network = ResidualMLP(mean_vector.numel(), self.hidden_width)
+        network.load_state_dict(state["network"])
+        self.network = network.eval()
+        self.mean_vector = mean_vector
 
     @torch.no_grad()
     def steering_vector(self, prompt_ids, config, *, T=3):
@@ -220,10 +272,12 @@ class ReSteer:
         if T:
             h = self._encode(prompt_ids)
             vector = vector.to(h)
+            if next(self.network.parameters()).device != h.device:
+                self.network.to(h.device)
             for _ in range(T):
                 generated = self._generate(prompt_ids, vector, config)
                 feedback = self._encode(prompt_ids, self._response_ids(generated))
-                vector = vector + self.alpha * self.network(h, feedback)
+                vector = vector + self.alpha * self._predict_delta(h, feedback)
         return vector
 
     @torch.no_grad()

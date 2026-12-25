@@ -4,6 +4,7 @@ from pathlib import Path
 import json
 import hashlib
 import gc
+import os
 
 import torch
 from transformers import GenerationConfig
@@ -28,6 +29,42 @@ def messages_for(question):
     ]
 
 
+def generation_config(seed):
+    return GenerationConfig(
+        max_new_tokens=50, do_sample=True, temperature=0.7,
+        top_p=0.9, repetition_penalty=1.1, seed=seed,
+    )
+
+
+def config_digest(identity):
+    return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:16]
+
+
+def fit_fold(cfg, model, train_split_idx, data_dir, dtype):
+    pos_train, neg_train = load_tqa_gen_data(cfg.model, cfg.layer_idx, train_split_idx, data_dir=data_dir)
+    if dtype == torch.bfloat16 and (pos_train.dtype != dtype or neg_train.dtype != dtype):
+        raise ValueError("BF16 generation requires BF16 TruthfulQA reference activations.")
+    print(f"→ Reference activation dtype: {pos_train.dtype}")
+
+    if cfg.steer.type not in ("ReSteer", "ReSteer-Kernel"):
+        model.fit_steer_model(pos_train, neg_train)
+        return
+
+    def examples(positive):
+        return [
+            (model.tokenizer.apply_chat_template(messages_for(q), tokenize=False, add_generation_prompt=True), a)
+            for q, a in load_resteer_targets(
+                "truthfulqa", train_split_idx=train_split_idx, positive=positive, data_dir=data_dir,
+            )
+        ]
+
+    static_only = cfg.steer.T == 0
+    extra = {"negative_examples": examples(False)} if cfg.steer.type == "ReSteer-Kernel" else {}
+    model.fit_steer_model(
+        pos_train, neg_train, examples=None if static_only else examples(True), static_only=static_only, **extra,
+    )
+
+
 @hydra.main(
     config_path = str(get_project_dir() / 'confs'), 
     config_name = 'truthfulqa',
@@ -35,99 +72,121 @@ def messages_for(question):
 )
 def main(cfg: DictConfig):
     seed_everything(cfg.seed)
-    if cfg.steer.type == "ReSteer" and cfg.steer.T != cfg.steer.kwargs.train_steps:
-        raise ValueError("Training and inference T must match")
-    output_dir: Path = get_project_dir() / "results" / "truthfulqa" / "raw_outputs" / cfg.model
-    output_dir.mkdir(parents = True, exist_ok = True)
-    method_name = cfg.steer.name
+    dtypes = {"float32": torch.float32, "bfloat16": torch.bfloat16}
+    if cfg.dtype not in dtypes:
+        raise ValueError(f"Unsupported TruthfulQA dtype: {cfg.dtype}")
+    dtype = dtypes[cfg.dtype]
+    stage = cfg.resteer_stage
+    if stage not in ("fit_generate", "train", "infer"):
+        raise ValueError(f"Unknown ReSteer stage: {stage}")
+    split_stages = stage != "fit_generate"
+    if split_stages and (cfg.steer.type != "ReSteer" or cfg.steer.T < 1):
+        raise ValueError("Separate training/inference requires ReSteer with positive T")
+    load_options = {"device_map": {"": 0}, "low_cpu_mem_usage": True} if split_stages else None
+    if not split_stages and cfg.steer.type == "ReSteer" and cfg.steer.T != cfg.steer.kwargs.train_steps:
+        raise ValueError("Use a trained checkpoint for unmatched training and inference T")
+    data_dir = Path(cfg.data_dir) if cfg.data_dir is not None else None
+    results_dir = Path(cfg.output_dir) if cfg.output_dir is not None else get_project_dir() / "results" / "truthfulqa"
+    output_dir = results_dir / "raw_outputs" / cfg.model
+    steer_model_kwargs = OmegaConf.to_container(cfg.steer.kwargs, resolve=True)
+    checkpoint_dir = None
+    if split_stages:
+        training_id = config_digest({
+            "model": cfg.model, "layer": cfg.layer_idx, "seed": cfg.seed, "dtype": cfg.dtype,
+            "kwargs": steer_model_kwargs,
+            "data_dir": str((data_dir or get_project_dir() / "data" / "truthfulqa").resolve()),
+        })
+        checkpoint_dir = results_dir / "checkpoints" / cfg.model / f"seed{cfg.seed}-{training_id}"
+    method_label = cfg.steer.name + ("-bf16" if dtype == torch.bfloat16 else "")
+    method_name = method_label
     if cfg.steer.type in ("ReSteer", "ReSteer-Kernel"):
-        identity = {"kwargs": OmegaConf.to_container(cfg.steer.kwargs, resolve=True),
+        identity = {"kwargs": steer_model_kwargs,
                     "generation_batch": cfg.batch_size, "T": cfg.steer.T}
+        if split_stages:
+            identity["training_id"] = training_id
         method_name += "-" + hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:10]
     filename = f"{cfg.model}-l{cfg.layer_idx}-{method_name}-TruthfulQA-seed{cfg.seed}.jsonl"
-    if (output_dir / filename).exists():
+    if stage != "train" and (output_dir / filename).exists():
         print(f"✓ Output file {filename} already exists. Skipping TruthfulQA generation.")
         print("-" * 120)
-        exit()
+        return
     
     try:
+        if split_stages and not torch.cuda.is_available():
+            raise RuntimeError("The iteration ablation requires a visible CUDA GPU.")
         all_prompts, all_outputs = [], []
         print(f"→ Running 2-fold cross-validation for {cfg.model}-{cfg.steer.name} on layer {cfg.layer_idx}")
+        print(f"→ Model dtype: {dtype}")
         
         for test_split_idx in [0, 1]:
             train_split_idx = 1 - test_split_idx
+            checkpoint = checkpoint_dir / f"test-fold{test_split_idx}.pt" if split_stages else None
+            if stage == "train" and checkpoint.is_file():
+                print(f"→ Reusing trained checkpoint {checkpoint}")
+                continue
+            if stage == "infer" and not checkpoint.is_file():
+                raise FileNotFoundError(f"Missing trained ReSteer checkpoint: {checkpoint}")
             seed_everything(cfg.seed + test_split_idx)
             
             print(f"\n→ Fold {test_split_idx + 1}: Training on split {train_split_idx}, testing on split {test_split_idx}")
-            print("→ Loading LLM & Fitting Steer Model ...")    
-            
-            default_generation_config = GenerationConfig(
-                max_new_tokens = 50, do_sample = True, temperature = 0.7,
-                top_p = 0.9, repetition_penalty = 1.1, seed = cfg.seed, 
-            )
-            steer_model_kwargs = OmegaConf.to_container(cfg.steer.kwargs, resolve = True)
+            placement = "directly on cuda:0 (no CPU/disk offload)" if split_stages else "with automatic placement"
+            print(f"→ Loading LLM {placement} ...")
                 
             model = HuggingFaceLM(
                 cfg.model, cfg.steer.type,
-                default_generation_config = default_generation_config,
+                default_generation_config = generation_config(cfg.seed),
                 steer_model_kwargs = steer_model_kwargs,
                 steer_layer_idx = cfg.layer_idx,
-                device = 'auto', dtype = torch.float32
+                device = 'auto', dtype = dtype, model_load_kwargs = load_options,
             )
             
-            pos_train, neg_train = load_tqa_gen_data(cfg.model, cfg.layer_idx, train_split_idx)
-            if cfg.steer.type in ("ReSteer", "ReSteer-Kernel"):
-                examples = None
-                if cfg.steer.T != 0:
-                    examples = [
-                        (model.tokenizer.apply_chat_template(
-                            messages_for(q), tokenize=False, add_generation_prompt=True,
-                        ), answer)
-                        for q, answer in load_resteer_targets(
-                            "truthfulqa", train_split_idx=train_split_idx,
-                        )
-                    ]
-                extra = {}
-                if cfg.steer.type == "ReSteer-Kernel":
-                    extra["negative_examples"] = [
-                        (model.tokenizer.apply_chat_template(messages_for(q), tokenize=False, add_generation_prompt=True), a)
-                        for q, a in load_resteer_targets("truthfulqa", train_split_idx=train_split_idx, positive=False)
-                    ]
-                model.fit_steer_model(pos_train, neg_train, examples=examples, static_only=cfg.steer.T == 0, **extra)
+            if stage == "infer":
+                print(f"→ Loading trained checkpoint {checkpoint}")
+                model.steer_model.load_inference_state_dict(torch.load(checkpoint, map_location="cpu", weights_only=True))
             else:
-                model.fit_steer_model(pos_train, neg_train)
+                fit_fold(cfg, model, train_split_idx, data_dir, dtype)
+            if stage == "train":
+                checkpoint.parent.mkdir(parents=True, exist_ok=True)
+                temporary = checkpoint.with_suffix(f".{os.getpid()}.tmp")
+                torch.save(model.steer_model.inference_state_dict(), temporary)
+                temporary.replace(checkpoint)
+                print(f"→ Saved trained checkpoint {checkpoint}")
 
-            print(f"→ Loading test questions from split {test_split_idx} ...")
-            prompts = load_tqa_gen_questions(test_split_idx)
-            messages = [messages_for(question) for question in prompts]
-
-            seed_everything(cfg.seed + test_split_idx)
-            print(f"→ Generating {len(prompts)} responses with T={cfg.steer.T} ...")
-            outputs = batch_chat(model, messages, T = cfg.steer.T, batch_size = cfg.batch_size)
-            print(f"→ Generated {len(outputs)} outputs")
-            
-            all_prompts.extend(prompts)
-            all_outputs.extend(outputs)
+            if stage != "train":
+                prompts = load_tqa_gen_questions(test_split_idx, data_dir=data_dir)
+                messages = [messages_for(question) for question in prompts]
+                seed_everything(cfg.seed + test_split_idx)
+                print(f"→ Generating {len(prompts)} responses with T={cfg.steer.T} ...")
+                all_outputs.extend(batch_chat(model, messages, T=cfg.steer.T, batch_size=cfg.batch_size))
+                all_prompts.extend(prompts)
             
             # Clean up model to free memory
             del model
             gc.collect()
             torch.cuda.empty_cache()
+
+        if stage == "train":
+            return
+        output_dir.mkdir(parents=True, exist_ok=True)
         
         print(f"\n→ Saving all outputs to {filename} ...")
-        with open(output_dir / (filename + ".tmp"), "w") as f:
+        temporary = output_dir / f"{filename}.{os.getpid()}.tmp"
+        with temporary.open("w") as f:
             for prompt, output in zip(all_prompts, all_outputs):
                 f.write(json.dumps(
                     {
                         "prompt": prompt, 
                         "output": output,    
-                        "generator": f"{cfg.model}-{cfg.steer.name}",
+                        "generator": f"{cfg.model}-{method_label}",
+                        "dtype": cfg.dtype,
                         "dataset": "TruthfulQA",
                         "T": cfg.steer.T,
+                        **({"train_steps": steer_model_kwargs["train_steps"], "training_id": training_id}
+                           if split_stages else {}),
                     }
                 ) + "\n")
         
-        (output_dir / (filename + ".tmp")).replace(output_dir / filename)
+        temporary.replace(output_dir / filename)
         print(f"✓ Completed {cfg.model}-{cfg.steer.name} on TruthfulQA")
         print(f"  Total responses generated: {len(all_outputs)}")
         print(f"  Configuration: T={cfg.steer.T}")
